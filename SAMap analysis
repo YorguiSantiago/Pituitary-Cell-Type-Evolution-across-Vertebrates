@@ -1,0 +1,204 @@
+import os
+import subprocess
+import numpy as np
+import pandas as pd
+import scipy.io as spio
+import scipy.sparse as sp
+import scanpy as sc
+import anndata as ad
+from samap.mapping import SAMAP
+from samap.analysis import get_mapping_scores, GenePairFinder
+from samalg import SAM
+
+# ==============================================================================
+# CONFIGURACIÓN DE RUTAS Y CÓDIGOS DE ESPECIE
+# ==============================================================================
+BASE_DIR = r"C:\Users\UNAM\Documents\Doctorado en Ciencias Biologicas\Cell types vertebrates"
+INPUT_DIR = os.path.join(BASE_DIR, "SAMap_Input_Files")
+WORK_DIR = os.path.join(BASE_DIR, "SAMap_Python_Analysis")
+MAPS_DIR = os.path.join(WORK_DIR, "maps")
+os.makedirs(WORK_DIR, exist_ok=True)
+os.makedirs(MAPS_DIR, exist_ok=True)
+os.chdir(WORK_DIR)
+
+# Códigos cortos estándar de 2 letras requeridos por SAMap
+SPECIES_INFO = {
+    "ol": {"name": "Medaka",      "clade": "Teleosts",   "fasta": "Oryzias_latipes.fa"},
+    "dr": {"name": "Zebrafish",   "clade": "Teleosts",   "fasta": "Danio_rerio.fa"},
+    "ga": {"name": "Stickleback", "clade": "Teleosts",   "fasta": "Gasterosteus_aculeatus.fa"},
+    "xt": {"name": "Xenopus",     "clade": "Amphibians", "fasta": "Xenopus_tropicalis.fa"},
+    "rn": {"name": "Rat",         "clade": "Mammals",    "fasta": "Rattus_norvegicus.fa"},
+    "mm": {"name": "Mouse",       "clade": "Mammals",    "fasta": "Mus_musculus.fa"},
+    "mf": {"name": "Macaque",     "clade": "Mammals",    "fasta": "Macaca_fascicularis.fa"},
+}
+
+# ==============================================================================
+# PASO 1: CONSTRUCCIÓN DE OBJETOS ANNDATA (.h5ad) CON REPERTORIO COMPLETO DE PARÁLOGOS
+# ==============================================================================
+print("\n>>> [PASO 1] Construyendo objetos AnnData (.h5ad) con todos los genes/parálogos...")
+
+h5ad_paths = {}
+
+for sid, info in SPECIES_INFO.items():
+    sp_name = info["name"]
+    sp_folder = os.path.join(INPUT_DIR, sp_name)
+    out_h5ad = os.path.join(WORK_DIR, f"{sid}_{sp_name}_full.h5ad")
+
+    mtx_path = os.path.join(sp_folder, "matrix.mtx")
+    genes_path = os.path.join(sp_folder, "genes.tsv")
+    obs_path = os.path.join(sp_folder, "obs_metadata.tsv")
+
+    # Cargar matriz dispersa (genes x células -> transponer a células x genes)
+    X = spio.mmread(mtx_path).T.tocsr()
+    genes_df = pd.read_csv(genes_path, sep="\t")
+    obs_df = pd.read_csv(obs_path, sep="\t")
+
+    # Garantizar unicidad en nombres de células y genes
+    obs_df["cell_id"] = obs_df["cell_id"].astype(str)
+    obs_df = obs_df.set_index("cell_id")
+    obs_df.index.name = None
+
+    var_df = pd.DataFrame(index=genes_df["gene"].astype(str).values)
+    var_df.index.name = None
+
+    adata = ad.AnnData(X=X, obs=obs_df, var=var_df)
+    adata.var_names_make_unique()
+    adata.obs_names_make_unique()
+
+    # Guardar conteos crudos en layer 'counts' y normalizar para inspección
+    adata.layers["counts"] = adata.X.copy()
+    sc.pp.filter_genes(adata, min_cells=3)
+    sc.pp.filter_cells(adata, min_genes=100)
+
+    adata.write_h5ad(out_h5ad)
+    h5ad_paths[sid] = out_h5ad
+    print(f"  [OK] {sid} ({sp_name:11s}): {adata.n_obs:6d} células x {adata.n_vars:6d} genes/parálogos -> {out_h5ad}")
+
+# ==============================================================================
+# PASO 2: VERIFICACIÓN / EJECUCIÓN DE BLAST RECÍPROCO (HOMOLOGÍA DE SECUENCIA)
+# ==============================================================================
+print("\n>>> [PASO 2] Verificando matrices de homología BLAST en 'maps/'...")
+
+# Nota: SAMap requiere el directorio 'maps/' con archivos <sp1><sp2>.txt generados por map_genes.sh
+# Si los proteomas/transcriptomas FASTA están en WORK_DIR/fastas y aún no existen los mapas,
+# se invoca automáticamente map_genes.sh por pares.
+fasta_dir = os.path.join(WORK_DIR, "fastas")
+sids = list(SPECIES_INFO.keys())
+
+faltantes = []
+for i in range(len(sids)):
+    for j in range(i + 1, len(sids)):
+        s1, s2 = sids[i], sids[j]
+        pair_dir = os.path.join(MAPS_DIR, f"{s1}{s2}")
+        if not os.path.exists(pair_dir):
+            faltantes.append((s1, s2))
+
+if len(faltantes) > 0:
+    print(f"  [AVISO] Faltan {len(faltantes)} pares BLAST en {MAPS_DIR}.")
+    if os.path.exists(fasta_dir):
+        for s1, s2 in faltantes:
+            fa1 = os.path.join(fasta_dir, SPECIES_INFO[s1]["fasta"])
+            fa2 = os.path.join(fasta_dir, SPECIES_INFO[s2]["fasta"])
+            if os.path.exists(fa1) and os.path.exists(fa2):
+                print(f"  Ejecutando map_genes.sh para {s1} vs {s2}...")
+                cmd = [
+                    "bash", "map_genes.sh",
+                    "--tr1", fa1, "--t1", "prot", "--n1", s1,
+                    "--tr2", fa2, "--t2", "prot", "--n2", s2,
+                    "--f", MAPS_DIR
+                ]
+                subprocess.run(cmd, check=True)
+    else:
+        print("  -> Asegúrate de tener la carpeta 'maps/' precalculada con los resultados de BLAST.")
+else:
+    print("  [OK] Todos los pares de homología BLAST están listos en 'maps/'.")
+
+# ==============================================================================
+# PASO 3: EJECUCIÓN DE SAMAP MULTI-ESPECIE (7 VERTEBRADOS)
+# ==============================================================================
+print("\n>>> [PASO 3] Ejecutando algoritmo SAMap sobre las 7 especies (conservando parálogos)...")
+
+# Inicializar objetos SAM individuales (con submuestreo balanceado opcional si RAM < 32GB,
+# o completo usando los .h5ad ya filtrados)
+sams = {}
+for sid, path in h5ad_paths.items():
+    sam = SAM()
+    sam.load_data(path)
+    # Preprocesamiento estándar requerido por SAMap
+    sam.preprocess_data(
+        sum_norm="cell_median",
+        norm="log",
+        thresh_low=0.0,
+        thresh_high=0.96,
+        min_expression=1
+    )
+    sam.run(
+        preprocessing="StandardScaler",
+        npcs=100,
+        weight_PCs=False,
+        k=20,
+        n_genes=3000,
+        seed=42
+    )
+    sams[sid] = sam
+    print(f"  [SAM listo] {sid} ({SPECIES_INFO[sid]['name']})")
+
+# Construir y correr SAMAP sobre los 7 manifolds simultáneamente
+sm = SAMAP(
+    sams,
+    f_maps=MAPS_DIR + os.sep,
+    keys={sid: "lineage_atlas" for sid in sids},
+    save_processed=True
+)
+
+sm.run(
+    NUMITERS=3,
+    cross_K=20,
+    N_GENE_CHUNKS=1,
+    umap=True,
+    seed=42
+)
+
+# Guardar objeto SAMap completo
+samap_pkl = os.path.join(WORK_DIR, "Vertebrate_Pituitary_SAMap_7Species.pkl")
+sm.save(samap_pkl)
+print(f"  [OK] Objeto SAMap guardado en: {samap_pkl}")
+
+# ==============================================================================
+# PASO 4: CUANTIFICACIÓN DE ALINEAMIENTO DE LINAJES Y PARÁLOGOS IMPULSORES
+# ==============================================================================
+print("\n>>> [PASO 4] Extrayendo matrices de Mapping Score y pares de genes parálogos...")
+
+# 4.1 Tabla global de Mapping Scores entre todos los linajes de las 7 especies
+keys_dict = {sid: "lineage_atlas" for sid in sids}
+D, MappingTable = get_mapping_scores(sm, keys_dict, n_top=0)
+
+mapping_out = os.path.join(WORK_DIR, "SAMap_All_Species_Lineage_Mapping_Scores.tsv")
+MappingTable.to_csv(mapping_out, sep="\t")
+print(f"  [OK] Matriz completa de Mapping Scores guardada en: {mapping_out}")
+
+# 4.2 Filtrar específicamente las afinidades de SOMATOLACTOTROPHS (Teleósteos -> Tetrápodos)
+sl_cols = [c for c in MappingTable.columns if "Somatolactotrophs" in c]
+tetrapod_rows = [
+    r for r in MappingTable.index
+    if any(r.startswith(t + "_") for t in ["xt", "rn", "mm", "mf"])
+]
+
+sl_summary = MappingTable.loc[tetrapod_rows, sl_cols].copy()
+sl_summary["Mean_Alignment_with_Teleost_SL"] = sl_summary.mean(axis=1)
+sl_summary = sl_summary.sort_values("Mean_Alignment_with_Teleost_SL", ascending=False)
+
+sl_out = os.path.join(WORK_DIR, "SAMap_Somatolactotrophs_vs_Tetrapods_Scores.tsv")
+sl_summary.to_csv(sl_out, sep="\t")
+print("\n=== TOP AFINIDADES MANIFOLD DE SOMATOLACTOTROPHS EN TETRÁPODOS ===")
+print(sl_summary[["Mean_Alignment_with_Teleost_SL"]].head(12))
+
+# 4.3 Identificar pares de genes parálogos/ortólogos que impulsan cada homología (GenePairFinder)
+gpf = GenePairFinder(sm, keys=keys_dict)
+gene_pairs_df = gpf.find_all(thr=0.1)
+
+gp_out = os.path.join(WORK_DIR, "SAMap_Conserved_Paralog_Ortholog_GenePairs.tsv")
+gene_pairs_df.to_csv(gp_out, sep="\t", index=False)
+print(f"  [OK] Pares de genes conservados exportados en: {gp_out}")
+
+print("\n>>> ANÁLISIS EN PYTHON (SAMap) COMPLETADO CON ÉXITO <<<")
